@@ -56,9 +56,13 @@ func (d *DataBase) GetLatestInquiries(botID string) ([]model.Inquiry, error) {
 }
 
 func (d *DataBase) UpdateInquiryDone(botID, timestamp string, done bool) error {
+	doneAt := time.Time{}
+	if done {
+		doneAt = timeNow()
+	}
 	return d.db.Model(&model.Inquiry{}).
 		Where("bot_id = ? AND timestamp = ?", botID, timestamp).
-		Update("done", done, "done_at", gorm.Expr("datetime('now')")).Error
+		Updates(map[string]interface{}{"done": done, "done_at": doneAt}).Error
 }
 
 func (d *DataBase) GetInquiry(botID, timestamp string) (*model.Inquiry, error) {
@@ -76,6 +80,15 @@ func (d *DataBase) GetMonthlyInquiries(botID string, endDate time.Time) ([]model
 	err := d.db.Where("bot_id = ? AND created_at BETWEEN ? AND ?",
 		botID, startDate, endDate).
 		Order("created_at desc").
+		Find(&inquiries).Error
+	return inquiries, err
+}
+
+func (d *DataBase) GetRecentDoneInquiries(botID string, since time.Time) ([]model.Inquiry, error) {
+	var inquiries []model.Inquiry
+	err := d.db.Where("bot_id = ? AND done = ? AND done_at >= ?", botID, true, since).
+		Order("done_at desc").
+		Limit(traceInquiriesLimit).
 		Find(&inquiries).Error
 	return inquiries, err
 }

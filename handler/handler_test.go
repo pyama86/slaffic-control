@@ -1237,3 +1237,204 @@ func TestHandler_handleReaction(t *testing.T) {
 		})
 	}
 }
+
+func TestDatastore_UpdateInquiryDone_DoneAt(t *testing.T) {
+	h, err := NewHandler()
+	assert.NoError(t, err)
+	botID := randomString(10)
+	ts := "1700000000.000100"
+	assert.NoError(t, h.ds.SaveInquiry(&model.Inquiry{BotID: botID, Timestamp: ts, ChannelID: "C1", CreatedAt: timeNow()}))
+
+	assert.NoError(t, h.ds.UpdateInquiryDone(botID, ts, true))
+	inquiry, err := h.ds.GetInquiry(botID, ts)
+	assert.NoError(t, err)
+	assert.True(t, inquiry.Done)
+	assert.False(t, inquiry.DoneAt.IsZero(), "完了にするとDoneAtが記録されるはず")
+
+	assert.NoError(t, h.ds.UpdateInquiryDone(botID, ts, false))
+	inquiry, err = h.ds.GetInquiry(botID, ts)
+	assert.NoError(t, err)
+	assert.False(t, inquiry.Done)
+	assert.True(t, inquiry.DoneAt.IsZero(), "未完了に戻すとDoneAtがゼロになるはず")
+}
+
+func TestDatastore_GetRecentDoneInquiries(t *testing.T) {
+	h, err := NewHandler()
+	assert.NoError(t, err)
+	botID := randomString(10)
+	now := timeNow()
+	since := now.AddDate(0, 0, -traceSinceDays)
+
+	save := func(ts string, in model.Inquiry) {
+		in.BotID = botID
+		in.Timestamp = ts
+		in.ChannelID = "C1"
+		in.CreatedAt = now.AddDate(0, 0, -20)
+		assert.NoError(t, h.ds.SaveInquiry(&in))
+	}
+	save("1700000000.000001", model.Inquiry{})
+	save("1700000000.000002", model.Inquiry{})
+	save("1700000000.000003", model.Inquiry{})
+	save("1700000000.000004", model.Inquiry{Done: true, DoneAt: now.AddDate(0, 0, -15)})
+	for _, ts := range []string{"1700000000.000001", "1700000000.000002"} {
+		assert.NoError(t, h.ds.UpdateInquiryDone(botID, ts, true))
+	}
+
+	got, err := h.ds.GetRecentDoneInquiries(botID, since)
+	assert.NoError(t, err)
+	timestamps := []string{}
+	for _, i := range got {
+		timestamps = append(timestamps, i.Timestamp)
+	}
+	assert.ElementsMatch(t, []string{"1700000000.000001", "1700000000.000002"}, timestamps,
+		"完了済みで期間内のものだけが取れるはず(未完了・期間外は除外)")
+
+	t.Run("上限で切られる", func(t *testing.T) {
+		limitBotID := randomString(10)
+		for i := 0; i < 35; i++ {
+			ts := fmt.Sprintf("1700000001.%06d", i)
+			assert.NoError(t, h.ds.SaveInquiry(&model.Inquiry{
+				BotID: limitBotID, Timestamp: ts, ChannelID: "C1", CreatedAt: now,
+				Done: true, DoneAt: now.Add(-time.Duration(i) * time.Minute),
+			}))
+		}
+		got, err := h.ds.GetRecentDoneInquiries(limitBotID, since)
+		assert.NoError(t, err)
+		assert.Len(t, got, 30)
+		assert.Equal(t, "1700000001.000000", got[0].Timestamp, "完了日時の新しい順のはず")
+	})
+}
+
+type fakeOpenAI struct {
+	detected []model.UnresolvedInquiry
+	calls    int
+	targets  []model.TraceTarget
+}
+
+func (f *fakeOpenAI) GenerateSummary([]model.InquiryConversation) (string, error) {
+	return "", nil
+}
+
+func (f *fakeOpenAI) DetectUnresolved(targets []model.TraceTarget) ([]model.UnresolvedInquiry, error) {
+	f.calls++
+	f.targets = targets
+	return f.detected, nil
+}
+
+type traceSlack struct {
+	messages   []map[string]string
+	ephemerals []map[string]string
+}
+
+func newTraceHandler(t *testing.T) (*Handler, *traceSlack, string) {
+	t.Helper()
+	botID := randomString(10)
+	rec := &traceSlack{}
+	capture := func(dst *[]map[string]string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			*dst = append(*dst, map[string]string{
+				"channel": r.FormValue("channel"),
+				"text":    r.FormValue("text"),
+				"blocks":  r.FormValue("blocks"),
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"ts":"1234.5678","message_ts":"1234.5678"}`))
+		}
+	}
+	server := slacktest.NewTestServer(func(c slacktest.Customize) {
+		c.Handle("/auth.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"ok": true, "user_id": "%s", "team_id": "T1234"}`, botID)
+		}))
+		c.Handle("/chat.postMessage", capture(&rec.messages))
+		c.Handle("/chat.postEphemeral", capture(&rec.ephemerals))
+		c.Handle("/conversations.replies", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"ts":"1700000000.000100","user":"U001","text":"お願いします"},{"ts":"1700000100.000100","user":"U002","text":"確認します"}]}`))
+		}))
+		c.Handle("/users.info", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"user":{"id":"U002","name":"bob","real_name":"Bob Tester"}}`))
+		}))
+	})
+	go server.Start()
+	t.Cleanup(server.Stop)
+
+	h, err := NewHandler()
+	assert.NoError(t, err)
+	h.client = slack.New("dummy-token", slack.OptionAPIURL(server.GetAPIURL()))
+	h.botID = botID
+	return h, rec, botID
+}
+
+func saveDoneInquiry(t *testing.T, h *Handler, botID, ts string) {
+	t.Helper()
+	now := timeNow()
+	assert.NoError(t, h.ds.SaveInquiry(&model.Inquiry{
+		BotID: botID, Timestamp: ts, ThreadTS: ts, ChannelID: "C999", UserID: "U001",
+		AssingneeID: "U002", Message: "問い合わせ " + ts, CreatedAt: now, Done: true, DoneAt: now,
+	}))
+}
+
+func TestHandler_handleMention_trace(t *testing.T) {
+	event := func(h *Handler) *myEvent {
+		return &myEvent{User: "U111", Channel: "C999", Text: fmt.Sprintf("<@%s> trace", h.botID)}
+	}
+
+	t.Run("OpenAI未設定", func(t *testing.T) {
+		h, rec, _ := newTraceHandler(t)
+		h.openapi = nil
+		h.handleMention(event(h))
+		assert.Len(t, rec.ephemerals, 1)
+		assert.Equal(t, "OpenAI APIの設定が必要です。", rec.ephemerals[0]["text"])
+		assert.Empty(t, rec.messages)
+	})
+
+	t.Run("対象0件ならOpenAIを呼ばず該当なし", func(t *testing.T) {
+		h, rec, _ := newTraceHandler(t)
+		fake := &fakeOpenAI{}
+		h.openapi = fake
+		h.handleMention(event(h))
+		assert.Equal(t, 0, fake.calls)
+		assert.Len(t, rec.messages, 1)
+		assert.Contains(t, rec.messages[0]["text"], "該当なし")
+	})
+
+	t.Run("該当あり", func(t *testing.T) {
+		h, rec, botID := newTraceHandler(t)
+		t.Setenv("SLACK_WORKSPACE_URL", "https://example.slack.com")
+		saveDoneInquiry(t, h, botID, "1700000000.000100")
+		saveDoneInquiry(t, h, botID, "1700000200.000100")
+		fake := &fakeOpenAI{detected: []model.UnresolvedInquiry{
+			{ID: "1700000000.000100", Reason: "確認しますで止まっています"},
+			{ID: "unknown", Reason: "入力に無いID"},
+		}}
+		h.openapi = fake
+
+		h.handleMention(event(h))
+
+		assert.Len(t, fake.targets, 2)
+		assert.Equal(t, "Bob Tester", fake.targets[0].AssingneeName)
+		assert.Equal(t, "U001", fake.targets[0].InquirerID)
+		assert.Equal(t, "U002", fake.targets[0].AssingneeID)
+		assert.Len(t, fake.targets[0].Conversations, 2)
+		assert.Len(t, rec.messages, 1)
+		blocks := rec.messages[0]["blocks"]
+		assert.Contains(t, blocks, "未解決の可能性がある問い合わせ")
+		assert.Contains(t, blocks, "https://example.slack.com/archives/C999/p1700000000000100")
+		assert.Contains(t, blocks, "Bob Tester")
+		assert.Contains(t, blocks, "確認しますで止まっています")
+		assert.NotContains(t, blocks, "入力に無いID")
+		assert.NotContains(t, blocks, "p1700000200000100", "判定されなかった問い合わせは含まれないはず")
+	})
+
+	t.Run("入力に無いIDのみなら該当なし", func(t *testing.T) {
+		h, rec, botID := newTraceHandler(t)
+		saveDoneInquiry(t, h, botID, "1700000000.000100")
+		h.openapi = &fakeOpenAI{detected: []model.UnresolvedInquiry{{ID: "unknown", Reason: "x"}}}
+		h.handleMention(event(h))
+		assert.Len(t, rec.messages, 1)
+		assert.Contains(t, rec.messages[0]["text"], "該当なし")
+	})
+}

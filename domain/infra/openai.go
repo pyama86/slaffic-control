@@ -2,6 +2,7 @@ package infra
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 
@@ -99,16 +100,66 @@ func (h *OpenAI) GenerateSummary(inquiries []model.InquiryConversation) (string,
 		inquiries,
 	)
 
+	return h.complete(prompt, openai.ChatCompletionNewParamsResponseFormatUnion{})
+}
+
+func (h *OpenAI) complete(prompt string, format openai.ChatCompletionNewParamsResponseFormatUnion) (string, error) {
 	response, err := h.client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
 		Messages: []openai.ChatCompletionMessageParamUnion{
 			openai.UserMessage(prompt),
 		},
-		Model: os.Getenv("OPENAI_MODEL"),
+		Model:          os.Getenv("OPENAI_MODEL"),
+		ResponseFormat: format,
 	})
-
 	if err != nil {
 		return "", fmt.Errorf("failed to call OpenAI API: %w", err)
 	}
+	if len(response.Choices) == 0 {
+		return "", fmt.Errorf("OpenAI API returned no choices")
+	}
 
 	return response.Choices[0].Message.Content, nil
+}
+
+func (h *OpenAI) DetectUnresolved(inquiries []model.TraceTarget) ([]model.UnresolvedInquiry, error) {
+	targets, err := json.Marshal(inquiries)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal inquiries: %w", err)
+	}
+
+	prompt := fmt.Sprintf(`## 依頼内容
+あなたに渡すコンテンツは、チームが「完了」としてクローズした問い合わせの一覧です。
+各問い合わせには id、担当者、問い合わせの内容、Slackのスレッドのやりとりが含まれます。
+スレッドの user_name は Slack のユーザーIDです。inquirer_id が問い合わせ者、assingnee_id が担当者のIDです。
+スレッドのやりとりを読み、実際には完了していなさそうな問い合わせだけを選んでください。
+
+## 判定の観点
+- 最後の発言が問い合わせ者の追加の質問や未回答の質問で終わっている
+- 「確認します」「後で対応します」などの発言で止まっており、その後の対応が見られない
+- 解決の合意、感謝、クローズを示す発言がない
+上記に該当しない問い合わせは返さないでください。
+
+## 出力形式
+JSONオブジェクトのみを返してください。該当がなければ items は空配列にしてください。
+reason は日本語で1〜2文で簡潔に書いてください。
+{"items": [{"id": "問い合わせのid", "reason": "未解決と判断した理由"}]}
+
+## 問い合わせ内容
+%s
+`, targets)
+
+	content, err := h.complete(prompt, openai.ChatCompletionNewParamsResponseFormatUnion{
+		OfJSONObject: &openai.ResponseFormatJSONObjectParam{},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var result struct {
+		Items []model.UnresolvedInquiry `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(content), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse OpenAI response: %w", err)
+	}
+	return result.Items, nil
 }
