@@ -26,12 +26,24 @@ const (
 	cmdHistory = "history"
 	cmdSummary = "summary"
 	cmdStats   = "stats"
+	cmdTrace   = "trace"
 	cmdHelp    = "help"
 )
 
+const (
+	traceSinceDays  = 14
+	traceReasonMax  = 500
+	traceNoResultMD = "🔎 *該当なし*: 直近%d日間に完了した問い合わせで、未解決の可能性があるものは見つかりませんでした。"
+)
+
+type OpenAIClient interface {
+	GenerateSummary([]model.InquiryConversation) (string, error)
+	DetectUnresolved([]model.TraceTarget) ([]model.UnresolvedInquiry, error)
+}
+
 type Handler struct {
 	client        infra.SlackAPI
-	openapi       *infra.OpenAI
+	openapi       OpenAIClient
 	userCache     *ttlcache.Cache[string, []slack.User]
 	groupCache    *ttlcache.Cache[string, []slack.UserGroup]
 	userInfoCache *ttlcache.Cache[string, *slack.User]
@@ -69,7 +81,10 @@ func NewHandler() (*Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize OpenAI client: %w", err)
 	}
-	h.openapi = oa
+	// typed nil をインターフェースに入れると未設定判定が効かなくなる
+	if oa != nil {
+		h.openapi = oa
+	}
 	return h, nil
 }
 
@@ -863,6 +878,15 @@ func stripMentionID(mention string) string {
 	return userID
 }
 
+// SlackメッセージURLの生成
+func inquiryURL(workspaceURL string, i model.Inquiry) string {
+	slackURL := fmt.Sprintf("%s/archives/%s/p%s", workspaceURL, i.ChannelID, strings.ReplaceAll(i.Timestamp, ".", ""))
+	if i.ThreadTS != "" {
+		slackURL += fmt.Sprintf("?thread_ts=%s&cid=%s", i.ThreadTS, i.ChannelID)
+	}
+	return slackURL
+}
+
 func (h *Handler) showInquiries(channelID, userID, threadTS string) error {
 	inquiries, err := h.ds.GetLatestInquiries(h.getBotUserID())
 	if err != nil {
@@ -887,18 +911,11 @@ func (h *Handler) showInquiries(channelID, userID, threadTS string) error {
 		slack.NewDividerBlock(),
 	}
 
-	// Slackのワークスペース名 (環境変数から取得)
-	workspaceURL := os.Getenv("SLACK_WORKSPACE_URL")
-
 	// 問い合わせ履歴をリスト化
 	for _, i := range inquiries {
 		t := i.CreatedAt.Format("2006-01-02 15:04:05")
 
-		// SlackメッセージURLの生成
-		slackURL := fmt.Sprintf("%s/archives/%s/p%s", workspaceURL, i.ChannelID, strings.ReplaceAll(i.Timestamp, ".", ""))
-		if i.ThreadTS != "" {
-			slackURL += fmt.Sprintf("?thread_ts=%s&cid=%s", i.ThreadTS, i.ChannelID)
-		}
+		slackURL := inquiryURL(os.Getenv("SLACK_WORKSPACE_URL"), i)
 		// 投稿者名の取得（メンションが飛ばないように）
 		postedBy := "不明"
 		userID := stripMentionID(i.UserID)
@@ -1237,6 +1254,22 @@ type myEvent struct {
 	ThreadTS  string `json:"thread_ts"`
 }
 
+// OpenAI が必要なコマンドを、未設定・失敗時の通知込みで実行する
+func (h *Handler) runOpenAICommand(cmd, channelID, userID, failureText string, run func() error) {
+	text := "OpenAI APIの設定が必要です。"
+	if h.openapi != nil {
+		err := run()
+		if err == nil {
+			return
+		}
+		slog.Error("OpenAI command failed", slog.String("command", cmd), slog.Any("err", err))
+		text = failureText
+	}
+	if _, err := h.client.PostEphemeral(channelID, userID, slack.MsgOptionText(text, false)); err != nil {
+		slog.Error("Failed to post message", slog.Any("err", err))
+	}
+}
+
 // メンションを受け取ったときの処理
 func (h *Handler) handleMention(event *myEvent) {
 	channelID := event.Channel
@@ -1273,27 +1306,16 @@ func (h *Handler) handleMention(event *myEvent) {
 	}
 
 	if trimmedMessage == cmdSummary {
-		if h.openapi == nil {
-			if _, err := h.client.PostEphemeral(
-				channelID,
-				userID,
-				slack.MsgOptionText("OpenAI APIの設定が必要です。", false),
-			); err != nil {
-				slog.Error("Failed to post message", slog.Any("err", err))
-			}
-			return
-		}
+		h.runOpenAICommand(cmdSummary, channelID, userID, "要約の取得に失敗しました。", func() error {
+			return h.showSummary(channelID, userID, event.ThreadTS)
+		})
+		return
+	}
 
-		if err := h.showSummary(channelID, userID, event.ThreadTS); err != nil {
-			slog.Error("showSummary failed", slog.Any("err", err))
-			if _, err := h.client.PostEphemeral(
-				channelID,
-				userID,
-				slack.MsgOptionText("要約の取得に失敗しました。", false),
-			); err != nil {
-				slog.Error("Failed to post message", slog.Any("err", err))
-			}
-		}
+	if trimmedMessage == cmdTrace {
+		h.runOpenAICommand(cmdTrace, channelID, userID, "追跡結果の取得に失敗しました。", func() error {
+			return h.showTrace(channelID, userID, event.ThreadTS)
+		})
 		return
 	}
 
@@ -1549,38 +1571,9 @@ func (h *Handler) showSummary(channelID, userID, ts string) error {
 	if err != nil {
 		return fmt.Errorf("GetLatestInquiries failed: %w", err)
 	}
-	inquiryConversations := []model.InquiryConversation{}
-	for _, i := range inquiries {
-		threadMessages := []model.Conversation{}
-		serarchTS := i.Timestamp
-		if i.ThreadTS != "" {
-			serarchTS = i.ThreadTS
-		}
-		if serarchTS != "" {
-			tm, err := h.threadMessages(serarchTS, i.ChannelID)
-			if err != nil {
-				return fmt.Errorf("threadMessages failed: %w", err)
-			}
-			threadMessages = tm
-		}
-
-		assingneeID := i.AssingneeID
-		if assingneeID == "" {
-			assingneeID = i.Mention
-		}
-
-		assingneeID = stripMentionID(assingneeID)
-		name, err := h.lookupRealNameOrHandle(assingneeID)
-		if err != nil {
-			return fmt.Errorf("lookupRealNameOrHandle failed: %w", err)
-		}
-
-		inquiryConversations = append(inquiryConversations, model.InquiryConversation{
-			TimeStamp:      i.Timestamp,
-			AssingneeName:  name,
-			InquiryContent: i.Message,
-			Conversations:  threadMessages,
-		})
+	inquiryConversations, err := h.inquiryConversations(inquiries)
+	if err != nil {
+		return err
 	}
 	summary, err := h.openapi.GenerateSummary(inquiryConversations)
 	if err != nil {
@@ -1613,6 +1606,120 @@ func (h *Handler) showSummary(channelID, userID, ts string) error {
 	}
 
 	return nil
+}
+
+// 担当者ID。未設定なら旧来のメンション先を使う
+func assingneeIDOf(i model.Inquiry) string {
+	id := i.AssingneeID
+	if id == "" {
+		id = i.Mention
+	}
+	return stripMentionID(id)
+}
+
+func (h *Handler) inquiryConversations(inquiries []model.Inquiry) ([]model.InquiryConversation, error) {
+	conversations := make([]model.InquiryConversation, 0, len(inquiries))
+	for _, i := range inquiries {
+		threadMessages := []model.Conversation{}
+		serarchTS := i.Timestamp
+		if i.ThreadTS != "" {
+			serarchTS = i.ThreadTS
+		}
+		if serarchTS != "" {
+			tm, err := h.threadMessages(serarchTS, i.ChannelID)
+			if err != nil {
+				return nil, fmt.Errorf("threadMessages failed: %w", err)
+			}
+			threadMessages = tm
+		}
+
+		name, err := h.lookupRealNameOrHandle(assingneeIDOf(i))
+		if err != nil {
+			return nil, fmt.Errorf("lookupRealNameOrHandle failed: %w", err)
+		}
+
+		conversations = append(conversations, model.InquiryConversation{
+			TimeStamp:      i.Timestamp,
+			AssingneeName:  name,
+			InquiryContent: i.Message,
+			Conversations:  threadMessages,
+		})
+	}
+	return conversations, nil
+}
+
+func (h *Handler) showTrace(channelID, userID, ts string) error {
+	if _, err := h.client.PostEphemeral(channelID, userID, slack.MsgOptionText("📭 *調査中...*", false)); err != nil {
+		return err
+	}
+
+	inquiries, err := h.ds.GetRecentDoneInquiries(h.getBotUserID(), timeNow().AddDate(0, 0, -traceSinceDays))
+	if err != nil {
+		return fmt.Errorf("GetRecentDoneInquiries failed: %w", err)
+	}
+
+	var unresolved []slack.Block
+	if len(inquiries) > 0 {
+		conversations, err := h.inquiryConversations(inquiries)
+		if err != nil {
+			return err
+		}
+		targets := make([]model.TraceTarget, 0, len(inquiries))
+		for idx, i := range inquiries {
+			targets = append(targets, model.TraceTarget{ID: i.Timestamp, InquirerID: i.UserID, AssingneeID: assingneeIDOf(i), InquiryConversation: conversations[idx]})
+		}
+
+		detected, err := h.openapi.DetectUnresolved(targets)
+		if err != nil {
+			return fmt.Errorf("DetectUnresolved failed: %w", err)
+		}
+		reasons := make(map[string]string, len(detected))
+		for _, d := range detected {
+			reasons[d.ID] = d.Reason
+		}
+
+		workspaceURL := os.Getenv("SLACK_WORKSPACE_URL")
+		for idx, i := range inquiries {
+			reason, ok := reasons[i.Timestamp]
+			if !ok {
+				continue
+			}
+			text := fmt.Sprintf("📅 <%s|%s の問い合わせ>\n*担当者:* %s\n*理由:* %s",
+				inquiryURL(workspaceURL, i),
+				i.CreatedAt.Format("2006-01-02 15:04"),
+				conversations[idx].AssingneeName,
+				truncateRunes(reason, traceReasonMax),
+			)
+			unresolved = append(unresolved, slack.NewSectionBlock(
+				slack.NewTextBlockObject("mrkdwn", text, false, false), nil, nil,
+			))
+		}
+	}
+
+	options := []slack.MsgOption{slack.MsgOptionTS(ts)}
+	if len(unresolved) == 0 {
+		options = append(options, slack.MsgOptionText(fmt.Sprintf(traceNoResultMD, traceSinceDays), false))
+	} else {
+		blocks := append([]slack.Block{
+			slack.NewHeaderBlock(
+				slack.NewTextBlockObject("plain_text", "🔎 完了済みだが未解決の可能性がある問い合わせ", false, false),
+			),
+			slack.NewDividerBlock(),
+		}, unresolved...)
+		options = append(options, slack.MsgOptionBlocks(blocks...))
+	}
+	if _, _, err := h.client.PostMessage(channelID, options...); err != nil {
+		return fmt.Errorf("PostMessage failed: %w", err)
+	}
+	return nil
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 func (h *Handler) threadMessages(ts, channelID string) ([]model.Conversation, error) {
@@ -1804,6 +1911,10 @@ func (h *Handler) showHelp(channelID, userID, threadTS string) error {
 		),
 		slack.NewSectionBlock(
 			slack.NewTextBlockObject("mrkdwn", "*`stats`*: 問い合わせの統計情報を表示します", false, false),
+			nil, nil,
+		),
+		slack.NewSectionBlock(
+			slack.NewTextBlockObject("mrkdwn", "*`trace`*: 完了済みだが未解決の可能性がある問い合わせを表示します", false, false),
 			nil, nil,
 		),
 		slack.NewDividerBlock(),

@@ -2,6 +2,7 @@ package infra
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -241,42 +242,14 @@ func (d *DynamoDB) GetLatestInquiries(botID string) ([]model.Inquiry, error) {
 	}
 
 	for _, item := range result.Items {
-		createdAtStr := getStringValue(item, "created_at")
-		if createdAtStr == "" {
+		inquiry, err := inquiryFromItem(item)
+		if errors.Is(err, errEmptyCreatedAt) {
 			continue
 		}
-		createdAt, err := time.Parse(time.RFC3339, createdAtStr)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse created_at (%s): %v", createdAtStr, err)
+			return nil, err
 		}
-
-		done, err := getNumberValue(item, "done")
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse done: %v", err)
-		}
-
-		doneAtStr := getStringValue(item, "done_at")
-		doneAt := time.Time{}
-		if doneAtStr != "" {
-			doneAt, err = time.Parse(time.RFC3339, doneAtStr)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse done_at (%s): %v", doneAtStr, err)
-			}
-		}
-
-		inquiry := model.Inquiry{
-			Timestamp:   getStringValue(item, "timestamp"),
-			ThreadTS:    getStringValue(item, "thread_ts"),
-			UserID:      getStringValue(item, "user_id"),
-			Mention:     getStringValue(item, "mention"),
-			AssingneeID: getStringValue(item, "assingnee_id"),
-			Message:     getStringValue(item, "message"),
-			ChannelID:   getStringValue(item, "channel_id"),
-			CreatedAt:   createdAt,
-			DoneAt:      doneAt,
-			Done:        done == 1,
-		}
-		inquiries = append(inquiries, inquiry)
+		inquiries = append(inquiries, *inquiry)
 	}
 
 	// Dynamoでうまいことソートできないのでここでソート
@@ -373,44 +346,11 @@ func (d *DynamoDB) GetInquiry(botID, ts string) (*model.Inquiry, error) {
 		return nil, nil
 	}
 
-	createdAtStr := getStringValue(result.Item, "created_at")
-	if createdAtStr == "" {
+	inquiry, err := inquiryFromItem(result.Item)
+	if errors.Is(err, errEmptyCreatedAt) {
 		return nil, fmt.Errorf("created_at is empty")
 	}
-	createdAt, err := time.Parse(time.RFC3339, createdAtStr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse created_at (%s): %v", createdAtStr, err)
-	}
-
-	done, err := getNumberValue(result.Item, "done")
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse done: %v", err)
-	}
-
-	donedAtStr := getStringValue(result.Item, "done_at")
-	doneAt := time.Time{}
-	if donedAtStr != "" {
-		doneAt, err = time.Parse(time.RFC3339, donedAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse done_at (%s): %v", donedAtStr, err)
-		}
-	}
-
-	inquiry := model.Inquiry{
-		BotID:       getStringValue(result.Item, "bot_id"),
-		Message:     getStringValue(result.Item, "message"),
-		ChannelID:   getStringValue(result.Item, "channel_id"),
-		Timestamp:   getStringValue(result.Item, "timestamp"),
-		ThreadTS:    getStringValue(result.Item, "thread_ts"),
-		UserID:      getStringValue(result.Item, "user_id"),
-		Mention:     getStringValue(result.Item, "mention"),
-		AssingneeID: getStringValue(result.Item, "assingnee_id"),
-		CreatedAt:   createdAt,
-		DoneAt:      doneAt,
-		Done:        done == 1,
-	}
-
-	return &inquiry, nil
+	return inquiry, err
 }
 
 func (d *DynamoDB) GetMonthlyInquiries(botID string, endDate time.Time) ([]model.Inquiry, error) {
@@ -437,48 +377,19 @@ func (d *DynamoDB) GetMonthlyInquiries(botID string, endDate time.Time) ([]model
 	}
 
 	for _, item := range result.Items {
-		createdAtStr := getStringValue(item, "created_at")
-		if createdAtStr == "" {
+		inquiry, err := inquiryFromItem(item)
+		if errors.Is(err, errEmptyCreatedAt) {
 			continue
 		}
-		createdAt, err := time.Parse(time.RFC3339, createdAtStr)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse created_at (%s): %v", createdAtStr, err)
+			return nil, err
 		}
 
 		// 日付範囲でフィルタリング
-		if createdAt.Before(startDate) || createdAt.After(endDate) {
+		if inquiry.CreatedAt.Before(startDate) || inquiry.CreatedAt.After(endDate) {
 			continue
 		}
-
-		done, err := getNumberValue(item, "done")
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse done: %v", err)
-		}
-
-		doneAt := time.Time{}
-		doneAtStr := getStringValue(item, "done_at")
-		if doneAtStr != "" {
-			doneAt, err = time.Parse(time.RFC3339, doneAtStr)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse done_at (%s): %v", doneAtStr, err)
-			}
-		}
-
-		inquiry := model.Inquiry{
-			BotID:       getStringValue(item, "bot_id"),
-			Timestamp:   getStringValue(item, "timestamp"),
-			ThreadTS:    getStringValue(item, "thread_ts"),
-			UserID:      getStringValue(item, "user_id"),
-			Mention:     getStringValue(item, "mention"),
-			AssingneeID: getStringValue(item, "assingnee_id"),
-			Message:     getStringValue(item, "message"),
-			ChannelID:   getStringValue(item, "channel_id"),
-			CreatedAt:   createdAt,
-			DoneAt:      doneAt,
-			Done:        done == 1,
-		}
-		inquiries = append(inquiries, inquiry)
+		inquiries = append(inquiries, *inquiry)
 	}
 
 	// 作成日時の降順でソート
@@ -486,4 +397,89 @@ func (d *DynamoDB) GetMonthlyInquiries(botID string, endDate time.Time) ([]model
 		return inquiries[i].CreatedAt.After(inquiries[j].CreatedAt)
 	})
 	return inquiries, nil
+}
+
+func (d *DynamoDB) GetRecentDoneInquiries(botID string, since time.Time) ([]model.Inquiry, error) {
+	var inquiries []model.Inquiry
+
+	// インデックスのソートキーが done のため日付順にならず、Limit はフィルタ前に効く。
+	// 取りこぼさないよう全件をページングして読み、Go 側で絞り込む。
+	input := &dynamodb.QueryInput{
+		TableName:              aws.String(inquiryTableName),
+		KeyConditionExpression: aws.String("bot_id = :bot_id AND done = :done"),
+		IndexName:              aws.String("BotIdDoneIndex"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":bot_id": &types.AttributeValueMemberS{Value: botID},
+			":done":   &types.AttributeValueMemberN{Value: "1"},
+		},
+	}
+
+	paginator := dynamodb.NewQueryPaginator(d.db, input)
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(context.TODO())
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range page.Items {
+			inquiry, err := inquiryFromItem(item)
+			if errors.Is(err, errEmptyCreatedAt) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if inquiry.DoneAt.IsZero() || inquiry.DoneAt.Before(since) {
+				continue
+			}
+			inquiries = append(inquiries, *inquiry)
+		}
+	}
+
+	sort.Slice(inquiries, func(i, j int) bool {
+		return inquiries[i].DoneAt.After(inquiries[j].DoneAt)
+	})
+	if len(inquiries) > traceInquiriesLimit {
+		inquiries = inquiries[:traceInquiriesLimit]
+	}
+	return inquiries, nil
+}
+
+var errEmptyCreatedAt = errors.New("created_at is empty")
+
+func inquiryFromItem(item map[string]types.AttributeValue) (*model.Inquiry, error) {
+	createdAtStr := getStringValue(item, "created_at")
+	if createdAtStr == "" {
+		return nil, errEmptyCreatedAt
+	}
+	createdAt, err := time.Parse(time.RFC3339, createdAtStr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse created_at (%s): %v", createdAtStr, err)
+	}
+
+	done, err := getNumberValue(item, "done")
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse done: %v", err)
+	}
+
+	doneAt := time.Time{}
+	if doneAtStr := getStringValue(item, "done_at"); doneAtStr != "" {
+		doneAt, err = time.Parse(time.RFC3339, doneAtStr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse done_at (%s): %v", doneAtStr, err)
+		}
+	}
+
+	return &model.Inquiry{
+		BotID:       getStringValue(item, "bot_id"),
+		Message:     getStringValue(item, "message"),
+		ChannelID:   getStringValue(item, "channel_id"),
+		Timestamp:   getStringValue(item, "timestamp"),
+		ThreadTS:    getStringValue(item, "thread_ts"),
+		UserID:      getStringValue(item, "user_id"),
+		Mention:     getStringValue(item, "mention"),
+		AssingneeID: getStringValue(item, "assingnee_id"),
+		CreatedAt:   createdAt,
+		DoneAt:      doneAt,
+		Done:        done == 1,
+	}, nil
 }

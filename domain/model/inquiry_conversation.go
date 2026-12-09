@@ -18,6 +18,20 @@ type InquiryConversation struct {
 	Conversations  []Conversation `json:"conversations"`
 }
 
+// TraceTarget は未解決判定の対象。ID は Inquiry.Timestamp。
+type TraceTarget struct {
+	ID          string `json:"id"`
+	InquirerID  string `json:"inquirer_id"`
+	AssingneeID string `json:"assingnee_id"`
+	InquiryConversation
+}
+
+// UnresolvedInquiry は未解決と判定された問い合わせ。
+type UnresolvedInquiry struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
+
 func (c Conversation) String() string {
 	return fmt.Sprintf("time:%s author:%s content:%s", c.TimeStamp, c.User, c.Text)
 }
